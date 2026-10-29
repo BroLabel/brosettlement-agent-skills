@@ -1,6 +1,6 @@
 ---
 name: brosettlement-onboarding
-description: Run an interactive BroSettlement onboarding wizard from account access to a working wallet, using the companion brosettlement-api skill for signed API operations and status verification. Use when a user wants step-by-step help creating or checking a BroSettlement account, choosing a Co-Signer installation folder, generating Ed25519 credentials, receiving manual Console instructions for user-created API keys, installing and starting the client-controlled Co-Signer, initializing MPC/DKG, verifying readiness, diagnosing Co-Signer version drift or MPC readiness anomalies, and creating the first ledger account and wallet.
+description: Run an interactive BroSettlement onboarding wizard from account access to a working wallet, using the companion brosettlement-api skill for signed API operations and status verification. Use when a user wants step-by-step help creating or checking a BroSettlement account, installing or upgrading the stable client-controlled Co-Signer, configuring persistent MPC custody and transfer approvals, generating Ed25519 credentials, receiving manual Console instructions for user-created API keys, initializing MPC/DKG, verifying readiness, diagnosing Co-Signer version drift or MPC readiness anomalies, and creating the first ledger account and wallet.
 ---
 
 # BroSettlement onboarding
@@ -283,13 +283,21 @@ approved runtime environment.
 
 ### 6. Install and configure the Co-Signer
 
-Clone the official repository into the selected folder. Download modules, run tests, and build
-the executable using the Quickstart commands.
+Resolve the latest stable release from the official GitHub Releases page once and record its exact
+tag and commit. The stable release documented for this workflow is `v2.2.0`; never substitute the
+default branch, an untagged commit, `staging`, or a preview tag. Clone that exact tag into the
+selected folder, download modules with `GOWORK=off`, run tests, and build the executable with the
+release version and revision embedded as shown in the onboarding reference. If GitHub now reports a
+different latest stable release, inspect its release notes and compatibility guidance before using
+it; do not silently apply `v2.2.0` storage or approval assumptions to another release.
 
 Then:
 
 1. Create separate, protected, non-overlapping primary and recovery shares directories for Share B
-   and Share C. Never place them under the same parent storage boundary in production.
+   and Share C under one private, durable common parent on the same local filesystem for `v2.2.0`
+   DKG and journal initialization. This release initially places both artifacts on the running
+   host; treat it as a quorum-bearing trust domain until C has been exported and removed under a
+   supported procedure. The required custody outcome is separate recovery storage for C.
 2. Generate one separate share-encryption key with `600` permissions and assign its stable
    non-secret key ID. Preserve both for the lifetime of the artifacts.
 3. Configure the environment selected by the conversation rule above:
@@ -303,8 +311,23 @@ Then:
    - configure the companion CLI with `BROSETTLEMENT_ENVIRONMENT=production` for production or
      `BROSETTLEMENT_ENVIRONMENT=staging` for staging. The CLI defaults to production when this
      variable is absent.
-4. Configure the required environment variables.
-5. Keep secrets out of committed `.env` files, logs, command arguments, and chat.
+4. Configure every required runtime variable, including both absolute share-directory paths. Do
+   not use the legacy `CO_SIGNER_SHARES_DIR` variable.
+5. Explain the two transfer-approval modes and ask the user to choose one before startup:
+   - `external` sends each approval request to the organization's exact HTTPS approval endpoint;
+     require a dedicated bearer credential, keep it separate from the Co-Signer API key, and stop
+     until that endpoint is ready;
+   - `auto_approve` durably approves new requests without an organization approval call. State
+     clearly that this is the `v2.2.0` default and obtain explicit acknowledgement before setting
+     it. Never allow an omitted variable to select this behavior silently.
+6. Set `CO_SIGNER_APPROVAL_MODE` explicitly. For `external`, also configure the exact direct HTTPS
+   `CO_SIGNER_APPROVAL_ENDPOINT` and protected `CO_SIGNER_APPROVAL_BEARER_TOKEN`; redirects and
+   fallback to automatic approval are not allowed.
+7. Use the default durable approval journal beside the primary store unless an already-provisioned
+   `CO_SIGNER_APPROVAL_JOURNAL_DIR` is required. Preserve the common parent, the marker inside the
+   primary store, and the complete journal across process or container replacement. Never create
+   an empty replacement for a missing initialized journal.
+8. Keep secrets out of committed `.env` files, logs, command arguments, and chat.
 
 If tests or the build fail, stop and diagnose them before startup.
 
@@ -316,6 +339,8 @@ secrets. Verify:
 - local `/health` returns HTTP `200`;
 - local `ready` is `true`;
 - DKG and signing capabilities are enabled;
+- the running release tag and Git commit match the tested stable build;
+- the configured approval mode is explicit and the durable journal path is on persistent storage;
 - Console reports the Co-Signer as **Online**.
 
 Launch safely:
@@ -350,12 +375,14 @@ available, report the installed and available versions/commits and ask whether t
 controlled update. Never update, rebuild, restart, or reinitialize automatically.
 
 Treat update approval as permission to test the approved version, not permission to discard local
-changes or replace the working binary. If the candidate cannot read the existing encrypted-share
-format, keep the compatible Co-Signer running and follow the protected legacy-archive workflow in
-the reference. After the old MPC share and its matching recovery material are archived, keep the
-existing Ed25519 pair, Console API key and Key ID, shares-directory path, share-encryption key, and
-runtime configuration unchanged. Offer to create only a new MPC key. Explain the wallet-continuity
-impact and obtain the required confirmations before archiving active share files or initializing it.
+changes or replace the working binary. An upgrade to `v2.2.0` requires a compatible backend and a
+coordinated cutover: pause new transfer intake and SIGN admission, drain nonterminal transfers and
+active SIGN sessions with the compatible old release, preserve the complete primary/recovery
+stores, encryption configuration, API credentials, approval history, and runtime configuration,
+then stop the old process before starting the tested candidate. Existing encrypted share records
+need no format migration. If any future candidate reports an incompatible format or lacks an
+official migration procedure, keep or restore the compatible process and stop; never invent a
+replacement-MPC or local archive procedure as an upgrade path.
 
 ### 8. Initialize MPC/DKG
 
@@ -396,30 +423,29 @@ Initialization completes only when:
 If DKG fails or expires, diagnose the terminal state before retrying. Do not create repeated
 initialization attempts blindly.
 
-### 8a. Separate Share C after DKG
+### 8a. Verify and separate recovery Share C after DKG
 
 After DKG is terminal and the MPC key and chains are ready, follow the Share B/Share C custody
 checkpoint in the onboarding reference before creating wallets. Explain that normal BroSettlement
-signing uses platform Share A plus client Share B; Share C does not participate. Share B must remain
-available to the running Co-Signer, while Share C is a client-controlled recovery share.
+signing uses platform Share A plus client Share B. Share C participates in DKG and is needed only
+for recovery after activation. The required custody outcome is to verify a protected C copy in
+separately controlled recovery storage and remove the original C artifact from the active host.
+While both artifacts are present there, the host and shared encryption key form a signing quorum.
 
-Show only the absolute artifact paths and purposes, never their contents. Require the user to make
-and verify a complete protected backup of Share C with the original share-encryption key and key
-ID. Ensure Share B has its own independent backup in a different trust domain. Use only a read-only
-filesystem existence check for the active-host Share C path. If the file is still present, say
-plainly that it was verified at that exact path, that keeping Share B and Share C on the active
-Co-Signer host is a critical security gap because together they form a signing quorum, and that
-the user must remove Share C from that host after verifying independent recovery custody. Do not
-ask for permission to stop or restart the Co-Signer, and never copy, move, rename, archive, upload,
-delete, or otherwise alter Share C. The agent must not perform the remediation itself.
+Show only the absolute artifact and journal paths and their purposes, never their contents. Use
+read-only checks to confirm that both immutable share artifacts, the primary-store journal marker,
+and the selected approval journal exist in their configured locations. Preserve Share B, the
+journal, marker, original share-encryption key and exact key ID, and required configuration.
+Do not copy or delete C as an improvised step: `v2.2.0` does not document a supported
+export-and-removal procedure. Report the custody requirement as unmet until a verified protected
+copy is separately controlled, the active C artifact is removed under an approved procedure, and
+normal A+B signing still works. Do not claim that a backup copy alone satisfies separation.
 
 Explain that B+C form a client-controlled 2-of-3 recovery quorum that can sign without platform
 Share A or BroSettlement participation. For a native TRX or standard TRC-20 recovery transfer on
 TRON Nile or mainnet, hand off only to the sibling `$brosettlement-disaster-recovery` skill and its
 controlled ceremony. Do not claim support for arbitrary contracts, other chains, or sign-only
-recovery. Never store B and C in one
-host, filesystem, vault, cloud account, backup set, or shared administrative domain outside the
-short recovery execution window, and never give either share to a third party.
+recovery. Never give either share, the encryption key, or approval journal to a third party.
 
 ### 9. Complete the Quickstart
 
@@ -536,7 +562,9 @@ After MPC readiness:
       [Nile explorer](https://nile.tronscan.org) for public transaction verification;
     - explain that the user may request the supported test asset from a faucet or send it from an
       external testnet wallet. A faucet needs only the public Nile address. Never ask for or enter
-      a seed phrase or private key, and never use mainnet funds;
+      a seed phrase or private key, and never use mainnet funds. In the current TRON derivation
+      model, Nile and mainnet may share the same wallet address; warn the user never to fund the
+      tutorial address with real mainnet assets and to verify the intended network independently;
     - snapshot the wallet balance and ledger entries, then ask the user to complete the faucet or
       external-wallet transfer and confirm when it has been broadcast. The user may provide the
       public transaction hash, but it is optional;
@@ -557,7 +585,9 @@ After MPC readiness:
     user's exact instruction is confirmation for that one request; do not preflight permissions,
     refetch Swagger, or ask again. If only a public source address is supplied, reuse its wallet ID
     from the onboarding result; perform one minimum wallet-resolution read only when that mapping
-    is genuinely unavailable.
+    is genuinely unavailable. State the configured approval mode before submission. In `external`
+    mode, the transfer may remain pending until the organization approval service returns a final
+    decision; in either mode, approval and blockchain execution are separate states.
 13. The command owns the single `POST /api/v1/transactions` and one immediate
     `GET /api/v1/transactions/{id}`. Do not repeat either call. If verification is non-terminal or
     unavailable, report **withdrawal accepted; verification pending**, return the retrieval
@@ -567,9 +597,9 @@ After MPC readiness:
     relevant. Do not add account, wallet, authentication, balance, Co-Signer, MPC, ledger-list, or
     WebSocket probes unless the returned transaction exposes a concrete inconsistency. Optional
     checks must not block or delay the result.
-14. Report the existing credential and MPC-share locations as described below. During normal
-    onboarding, do not ask for a backup destination or copy, move, archive, upload, or display any
-    secret. Use the protected archive exception only for an approved incompatible upgrade.
+14. Report the existing credential, MPC-share, and approval-journal locations as described below.
+    Report whether the Share C separation requirement is complete or blocked. Do not improvise a
+    copy, move, archive, upload, or deletion of custody artifacts.
 
 ### Report secret locations and recovery requirements
 
@@ -583,10 +613,15 @@ For each item, explain its purpose:
 - Co-Signer public PEM: registered in Console and safe to display, but not a secret;
 - share-encryption key: decrypts the locally stored encrypted MPC share;
 - primary Share B directory and artifact: remains available to the Co-Signer for normal A+B signing;
-- recovery Share C directory and artifact: must be backed up and removed from the active Co-Signer
-  host after DKG;
+- recovery Share C directory and artifact: generated locally during DKG, required only for B+C
+  recovery after activation; report the active path and separately controlled recovery location
+  only when each has actually been verified;
 - share-encryption key ID: non-secret binding required together with the original encryption key
   to restore either immutable artifact;
+- approval journal and primary-store initialization marker: durable approval, replay, and execution
+  evidence that must remain consistent and survive process or container replacement;
+- approval configuration: records the explicit mode and, for `external`, the protected endpoint
+  and bearer-credential references without displaying their values;
 - integration Ed25519 private PEM: signs ledger, wallet, and other integration API requests for
   its current API Key ID;
 - integration public PEM: registered in Console and safe to display, but not a secret;
@@ -598,12 +633,16 @@ fingerprints that were not already approved for display, or environment-variable
 user to preserve these paths and make their own protected, encrypted backup in a trusted secret
 manager or offline storage. Do not ask where to save it and do not perform the copy.
 
-State clearly that retaining signing access requires the immutable Share B and Share C artifacts,
-the original share-encryption key, and its exact key ID. Keep B and C in separate client-controlled
-trust domains and never combine them in one backup. Losing B blocks normal signing; losing C removes
-the client recovery quorum. Also preserve each API private key when the corresponding existing API
-Key ID will continue to be used; rotating an API credential does not recover MPC shares. Never
-initialize a replacement MPC key as a backup procedure.
+State clearly that normal signing and approval continuity require Share B, the original
+share-encryption key and exact key ID, the complete approval journal and primary marker, and the
+matching runtime configuration. Preserve C separately for B+C recovery; its absence from the
+active host after activation does not itself block A+B signing. Until verified removal, treat the
+live host as a quorum-bearing trust domain. Losing B blocks normal signing; losing the separately
+held C removes the client recovery quorum; losing or replacing initialized journal evidence stops
+safe approval processing. Keep B and C in independently controlled backup domains. Also preserve
+each API private key when the corresponding existing API Key ID will continue to be used;
+rotating an API credential does not recover MPC shares. Never initialize a replacement MPC key as
+a backup procedure.
 
 ## Operating rules
 
@@ -634,12 +673,16 @@ initialize a replacement MPC key as a backup procedure.
   tutorial network or infer additional networks.
 - Do not create a wallet before MPC is ready.
 - Do not change the API key, share-encryption key, or shares directory while DKG or signing is active.
-- After successful DKG, use only a read-only existence check for Share C. If it remains on the
-  active Co-Signer host, report its path, identify the critical signing-quorum security gap, and
-  tell the user to remove it themselves only after backup verification. Never stop or restart the
-  Co-Signer and never copy, move, rename, archive, upload, or delete Share C.
-- Never store, back up, transmit, or administer Share B and Share C together. Do not grant a third
-  party access to either share or upload either artifact to chat, email, tickets, or shared drives.
+- In `v2.2.0`, provision separate B and C directories for DKG. After activation, require verified
+  separate custody and removal of C from the active host. This release lacks a documented
+  export-and-removal procedure, so report the requirement as unresolved rather than directing an
+  unverified manual deletion or claiming that B+C colocation is the desired steady state.
+- Never edit, replace, upload, or disclose either share, the primary-store journal marker, or
+  initialized approval-journal evidence. Do not delete B, the marker, or journal history; do not
+  delete C until its separate copy and the removal procedure have been verified.
+- Require an explicit `CO_SIGNER_APPROVAL_MODE`. Never allow omission to select `auto_approve`
+  silently, never fall back from `external` to `auto_approve`, and never switch modes to bypass an
+  unavailable endpoint, missing journal, or integrity error.
 - Use `$brosettlement-disaster-recovery` only for its supported native TRX or standard TRC-20
   Nile/mainnet recovery ceremony. Do not generalize it into support for other chains or arbitrary
   contract calls.
@@ -651,10 +694,10 @@ initialize a replacement MPC key as a backup procedure.
 - Never run `git reset --hard`, `git clean`, discard a patch, overwrite modified files, or otherwise
   remove local Co-Signer changes as part of an update. Use a separate candidate checkout when the
   existing worktree is dirty.
-- When a candidate is incompatible with legacy shares, archive the old MPC share and matching
-  recovery material only after explicit approval. Reuse the existing Ed25519 pair, Console API
-  key, shares-directory path, share-encryption key, and runtime configuration; offer only a new
-  MPC key. Do not present it as a migration of old wallets.
+- Coordinate a `v2.2.0` upgrade with a compatible backend, paused transfer/SIGN intake, and drained
+  in-flight work. Preserve both share stores, the encryption configuration, complete approval
+  journal and marker, API credentials, and runtime configuration. If a future release requires an
+  unsupported migration, stop and require an official procedure; never invent a replacement key.
 - Never say that onboarding prohibits mainnet operations. Testnet is the no-funds tutorial
   default; an explicitly selected mainnet flow is allowed after production-readiness checks and
   confirmation of each state-changing mainnet action.
@@ -667,9 +710,11 @@ initialize a replacement MPC key as a backup procedure.
   probe solely to predict a mutation-only scope before an explicitly authorized withdrawal.
 - Never wait synchronously on an unbounded WebSocket listener. Use REST for required lifecycle
   verification and give every optional WebSocket observation an explicit finite stop condition.
-- Do not ask for a backup directory or copy secrets during normal onboarding; report the existing
-  absolute paths and let the user perform their own secure backup. The only exception is the
-  explicitly approved protected legacy archive required for an incompatible Co-Signer upgrade.
+- Report the recovery Share C separation requirement and its actual status. Do not invent an
+  export or removal procedure to make onboarding appear complete.
+- For TRON, state that Nile and mainnet may currently share the same derived address. Never treat
+  an address as network proof, fund a tutorial address with real mainnet assets, or imply that
+  either approval mode independently verifies the TRON network.
 - For a production Linux deployment, reject installation, configuration, secret, and state paths
   containing whitespace, control characters, or shell metacharacters before startup. Regardless
   of the path, never construct the Co-Signer launch by interpolating it into an unquoted shell
@@ -689,13 +734,15 @@ full onboarding report or list credential/share paths unless the user asked to r
 - Co-Signer API key created with required MPC scopes;
 - integration API key and scopes used for ledger account and wallet creation;
 - Co-Signer installed and built;
-- Co-Signer running version and Git commit, plus the latest-version comparison when troubleshooting required it;
+- exact stable Co-Signer release tag and Git commit, plus the latest-version comparison when
+  troubleshooting required it;
+- explicit transfer-approval mode, approval endpoint readiness when `external`, and the durable
+  approval-journal path without secret values;
 - Co-Signer local health;
 - Console heartbeat;
 - MPC/DKG status;
-- Share B operational custody, separate Share C backup status, and the read-only Share C presence
-  result. If Share C is still present, report the unresolved critical security gap without altering
-  the file;
+- read-only confirmation of B and the journal on persistent storage, plus the verified location
+  and separation status of C; disclose a remaining B+C colocation risk until removal is verified;
 - all ready networks from the latest successful `GET /api/v1/mpc/status` response;
 - ledger account and wallet identifiers;
 - test transaction status;
