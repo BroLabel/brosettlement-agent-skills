@@ -3,29 +3,26 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	coretss "github.com/BroLabel/brosettlement-mpc-core/tss"
-	"github.com/btcsuite/btcd/btcec"
+	"github.com/btcsuite/btcd/btcec/v2"
 )
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
-	return function(request)
-}
-
 func TestDiscoverWalletBySourceAddress(t *testing.T) {
-	privateKey, publicKey := btcec.PrivKeyFromBytes(btcec.S256(), bytes.Repeat([]byte{0x21}, 32))
-	defer privateKey.D.SetInt64(0)
+	privateKey, publicKey := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{0x21}, 32))
+	defer privateKey.Zero()
 	accountPublic := publicKey.SerializeUncompressed()
 	chainCode := bytes.Repeat([]byte{0x42}, 32)
 	network := networkConfig{name: "nile", chain: nileChain}
@@ -149,9 +146,11 @@ func TestCreateTRC20TransactionValidatesSigningIntent(t *testing.T) {
 	digest := sha256.Sum256([]byte{1, 2, 3, 4})
 	txID := hex.EncodeToString(digest[:])
 
-	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/wallet/triggersmartcontract" {
-			return nil, fmt.Errorf("unexpected path %s", request.URL.Path)
+			t.Errorf("unexpected RPC request (broadcast is forbidden): %s", request.URL.Path)
+			http.Error(writer, "unexpected RPC request", http.StatusBadRequest)
+			return
 		}
 		var body map[string]any
 		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
@@ -171,21 +170,238 @@ func TestCreateTRC20TransactionValidatesSigningIntent(t *testing.T) {
 			},
 		})
 		if err != nil {
-			return nil, err
+			t.Errorf("encode response: %v", err)
+			http.Error(writer, "encode response", http.StatusInternalServerError)
+			return
 		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Body:       io.NopCloser(bytes.NewReader(responseBody)),
-			Header:     make(http.Header),
-		}, nil
-	})}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write(responseBody)
+	}))
+	defer server.Close()
+	client := server.Client()
 
-	network := networkConfig{name: "test", chain: nileChain, rpcBase: "https://rpc.invalid"}
+	network := networkConfig{name: "test", chain: nileChain, rpcBase: server.URL}
 	transaction, raw, gotDigest, err := createTRC20Transaction(client, network, nil, source, destination, contract, amount, feeLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if transaction.TxID != txID || raw.FeeLimit != feeLimit || !bytes.Equal(gotDigest, digest[:]) {
 		t.Fatalf("unexpected transaction validation result: tx=%s fee=%d digest=%x", transaction.TxID, raw.FeeLimit, gotDigest)
+	}
+}
+
+// TestLegacyBCRecoverySignature consumes artifacts frozen by the old production
+// writer. It deliberately has no fresh-fixture fallback. All inputs are public
+// synthetic compatibility fixtures: TEST ONLY — NEVER FUND.
+func TestLegacyBCRecoverySignature(t *testing.T) {
+	inputPath := os.Getenv("MPC_RECOVERY_PROOF_INPUT")
+	manifestPath := os.Getenv("MPC_LEGACY_CORE_MANIFEST")
+	if inputPath == "" || manifestPath == "" {
+		t.Skip("encrypted legacy recovery proof pending: supply frozen C02 MPC_RECOVERY_PROOF_INPUT and K01 MPC_LEGACY_CORE_MANIFEST; a skip is not recovery-readiness evidence")
+	}
+	var input legacyRecoveryInput
+	readLegacyJSON(t, inputPath, &input)
+	if input.Version != 1 || !canonicalKeyIDPattern.MatchString(input.KeyID) {
+		t.Fatal("invalid frozen recovery input contract")
+	}
+	manifest := readLegacyManifest(t, manifestPath)
+	keyPath := filepath.Join(t.TempDir(), "TEST-ONLY-NEVER-FUND-encryption-key.txt")
+	if err := os.WriteFile(keyPath, []byte(input.EncodedKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key, err := readEncryptionKey(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(key)
+	paths := []string{
+		filepath.Join(input.PrimaryDirectory, input.KeyID+".primary.json"),
+		filepath.Join(input.RecoveryDirectory, input.KeyID+".recovery.json"),
+	}
+	before := [2][32]byte{legacyFileHash(t, paths[0]), legacyFileHash(t, paths[1])}
+	defer func() {
+		for index, path := range paths {
+			if after := legacyFileHash(t, path); after != before[index] {
+				t.Errorf("frozen ciphertext changed at %s", path)
+			}
+		}
+	}()
+	primary, err := loadArtifact(paths[0], key)
+	if err != nil {
+		t.Fatalf("load frozen Share B via production reader: %v", err)
+	}
+	defer primary.clear()
+	recovery, err := loadArtifact(paths[1], key)
+	if err != nil {
+		t.Fatalf("load frozen Share C via production reader: %v", err)
+	}
+	defer recovery.clear()
+	if err := validateArtifactPair(primary, recovery); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := base64.StdEncoding.DecodeString(input.DescriptorBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(descriptor)
+	for _, artifact := range []*loadedArtifact{primary, recovery} {
+		accountPoint, err := btcec.ParsePubKey(artifact.accountPublic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if artifact.keyRef != input.KeyRef || artifact.sessionID != input.SessionID || artifact.descriptor.KeyID != input.KeyID ||
+			!bytes.Equal(artifact.descriptorBytes, descriptor) || hex.EncodeToString(accountPoint.SerializeUncompressed()) != manifest.RootPublicKey || artifact.codecVersion != manifest.CodecVersion {
+			t.Fatal("legacy artifact public identity or binding changed")
+		}
+		found := false
+		for _, participant := range manifest.Participants {
+			if participant.PartyID == artifact.partyID && fmt.Sprintf("%x", sha256.Sum256(artifact.shareBlob)) == participant.SHA256 {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("legacy artifact does not contain an unchanged K01 share")
+		}
+	}
+	chainCode, err := chainCodeFromShare(primary.shareBlob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(chainCode)
+	if hex.EncodeToString(chainCode) != manifest.ChainCode {
+		t.Fatal("legacy chain code changed")
+	}
+	t.Run("wrong encryption key", func(t *testing.T) {
+		wrong := append([]byte(nil), key...)
+		defer clear(wrong)
+		wrong[0] ^= 1
+		if _, err := loadArtifact(paths[0], wrong); err == nil {
+			t.Fatal("wrong encryption key accepted")
+		}
+	})
+	t.Run("corrupt artifact", func(t *testing.T) {
+		contents, err := os.ReadFile(paths[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(contents)
+		corrupt := filepath.Join(t.TempDir(), "corrupt-primary.json")
+		if err := os.WriteFile(corrupt, contents[:len(contents)/2], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadArtifact(corrupt, key); err == nil {
+			t.Fatal("truncated artifact accepted")
+		}
+	})
+	verifiedPaths := make(map[string]bool)
+	for _, frozen := range manifest.Signatures {
+		if len(frozen.Parties) != 2 || frozen.Parties[0] != primary.partyID || frozen.Parties[1] != recovery.partyID {
+			continue
+		}
+		verifiedPaths[frozen.Path] = true
+		t.Run(frozen.Path, func(t *testing.T) {
+			public := ""
+			for _, child := range manifest.Children {
+				if child.Path == frozen.Path {
+					public = child.PublicKey
+				}
+			}
+			if public == "" {
+				t.Fatal("missing independent frozen public expectation")
+			}
+			digest, err := hex.DecodeString(frozen.Digest)
+			if err != nil || len(digest) != 32 {
+				t.Fatal("invalid frozen full digest")
+			}
+			defer clear(digest)
+			derivation := legacyDerivation(frozen.Path, public)
+			signature, err := signDigest(input.KeyID, derivation, digest, primary.partyID, recovery.partyID, primary.shareBlob, recovery.shareBlob)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(signature.GetM(), digest) {
+				t.Fatalf("full digest bytes changed: got %x; want %x", signature.GetM(), digest)
+			}
+			if err := verifySignature(signature, public, digest); err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := encodeTronSignature(signature)
+			if err != nil || len(encoded) != 130 {
+				t.Fatal("invalid TRON signature packaging")
+			}
+			wrong := derivation
+			wrong.DerivedPublicKey = manifest.RootPublicKey
+			if _, err := signDigest(input.KeyID, wrong, digest, primary.partyID, recovery.partyID, primary.shareBlob, recovery.shareBlob); err == nil {
+				t.Fatal("wrong derivation public binding accepted")
+			}
+		})
+	}
+	if len(verifiedPaths) != 2 || !verifiedPaths["/0/0"] || !verifiedPaths["/1/7"] {
+		t.Fatal("frozen B+C proof requires both independent child paths /0/0 and /1/7")
+	}
+}
+
+type legacyRecoveryInput struct {
+	Version           int    `json:"version"`
+	KeyRef            string `json:"keyRef"`
+	EncodedKey        string `json:"encodedKey"`
+	KeyID             string `json:"keyId"`
+	SessionID         string `json:"sessionId"`
+	DescriptorBase64  string `json:"descriptorBase64"`
+	PrimaryDirectory  string `json:"primaryDirectory"`
+	RecoveryDirectory string `json:"recoveryDirectory"`
+}
+
+type legacyCoreManifest struct {
+	Warning       string
+	CodecVersion  uint32
+	RootPublicKey string
+	ChainCode     string
+	Participants  []struct{ PartyID, SHA256 string }
+	Children      []struct{ Path, PublicKey string }
+	Signatures    []struct {
+		Parties      []string
+		Path, Digest string
+	}
+}
+
+func readLegacyJSON(t *testing.T, path string, target any) {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(contents, target); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readLegacyManifest(t *testing.T, path string) legacyCoreManifest {
+	t.Helper()
+	var manifest legacyCoreManifest
+	readLegacyJSON(t, path, &manifest)
+	if manifest.Warning != "TEST ONLY — NEVER FUND" {
+		t.Fatal("fixture is not marked TEST ONLY — NEVER FUND")
+	}
+	return manifest
+}
+
+func legacyFileHash(t *testing.T, path string) [32]byte {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha256.Sum256(contents)
+}
+
+func legacyDerivation(path, public string) coretss.DerivationContext {
+	return coretss.DerivationContext{
+		ProfileID: "legacy-recovery-test-only", Chain: nileChain,
+		Algorithm: coretss.AlgorithmECDSA, Curve: coretss.CurveSecp256k1,
+		Scheme:          coretss.DerivationSchemeBIP32Secp256k1,
+		PublicKeyFormat: coretss.PublicKeyFormatUncompressedHex,
+		AccountPath:     tronAccountPath, ChildPath: path, FullPath: tronAccountPath + path,
+		AddressEncoding: "tron_base58check", DerivedPublicKey: public,
 	}
 }
