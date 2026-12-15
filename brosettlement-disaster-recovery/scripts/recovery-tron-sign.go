@@ -31,8 +31,9 @@ import (
 
 	"github.com/BroLabel/brosettlement-mpc-core/protocol"
 	coretss "github.com/BroLabel/brosettlement-mpc-core/tss"
-	"github.com/bnb-chain/tss-lib/common"
-	"github.com/btcsuite/btcd/btcec"
+	"github.com/bnb-chain/tss-lib/v3/common"
+	"github.com/btcsuite/btcd/btcec/v2"
+	btcecdsa "github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcutil/base58"
 	"golang.org/x/crypto/sha3"
 	"golang.org/x/sync/errgroup"
@@ -890,7 +891,7 @@ func chainCodeFromShare(blob []byte) ([]byte, error) {
 }
 
 func discoverWallet(accountPublic, chainCode []byte, source string, searchLimit int, network networkConfig) (coretss.DerivationContext, string, string, int, error) {
-	point, err := btcec.ParsePubKey(accountPublic, btcec.S256())
+	point, err := btcec.ParsePubKey(accountPublic)
 	if err != nil {
 		return coretss.DerivationContext{}, "", "", 0, errors.New("parse account public key")
 	}
@@ -1325,7 +1326,7 @@ func verifySignature(signature *common.SignatureData, publicKeyHex string, diges
 	if err != nil {
 		return errors.New("decode derived public key")
 	}
-	publicKey, err := btcec.ParsePubKey(publicKeyBytes, btcec.S256())
+	publicKey, err := btcec.ParsePubKey(publicKeyBytes)
 	if err != nil {
 		return errors.New("parse derived public key")
 	}
@@ -1340,7 +1341,7 @@ func verifySignature(signature *common.SignatureData, publicKeyHex string, diges
 	compact[0] = 27 + 4 + recovery[0]
 	copy(compact[1:33], signature.GetR())
 	copy(compact[33:], signature.GetS())
-	recovered, _, err := btcec.RecoverCompact(btcec.S256(), compact, digest)
+	recovered, _, err := btcecdsa.RecoverCompact(compact, digest)
 	clear(compact)
 	if err != nil || !bytes.Equal(recovered.SerializeUncompressed(), publicKey.SerializeUncompressed()) {
 		return errors.New("signature recovery ID does not match derived TRON public key")
